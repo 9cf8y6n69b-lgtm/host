@@ -58,6 +58,8 @@ def attach(bot):
     state = {"presence": current}
 
     def schedule():
+        if not state["presence"].get("status"):
+            return  # لا نغيّر شيئاً إن لم تُضبط حالة من اللوحة
         status, activity = _build(state["presence"])
         asyncio.run_coroutine_threadsafe(
             bot.change_presence(status=status, activity=activity), bot.loop

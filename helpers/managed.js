@@ -25,7 +25,7 @@ const TYPES = {
 const STATUSES = ['online', 'idle', 'dnd', 'invisible'];
 
 function apply(client, p) {
-  if (!client.user || !p) return;
+  if (!client.user || !p || !p.status) return; // لا نغيّر شيئاً إن لم تُضبط حالة من اللوحة
   const status = STATUSES.includes(p.status) ? p.status : 'online';
   const activities = [];
   if (p.activityType && p.name) {
