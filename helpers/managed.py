@@ -48,6 +48,9 @@ def _build(p):
 
 
 def attach(bot):
+    if getattr(bot, "_managed_attached", False):
+        return
+    bot._managed_attached = True
     try:
         current = json.loads(os.environ.get("BOT_PRESENCE") or "{}")
     except Exception:

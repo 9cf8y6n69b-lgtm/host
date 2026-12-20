@@ -5,7 +5,15 @@
 // الاستخدام داخل ملف البوت قبل client.login:
 //   require('../helpers/managed')(client);
 
-const { Events, ActivityType } = require('discord.js');
+// نستخدم نسخة discord.js الخاصة بالبوت المستضاف إن وُجدت (مشاريع zip)
+function loadDiscord() {
+  try {
+    return require(require.resolve('discord.js', { paths: [process.cwd()] }));
+  } catch {
+    return require('discord.js');
+  }
+}
+const { Events, ActivityType } = loadDiscord();
 
 const TYPES = {
   playing: ActivityType.Playing,
@@ -29,6 +37,8 @@ function apply(client, p) {
 }
 
 module.exports = function managed(client) {
+  if (client.__managedAttached) return; // لا نربط مرتين
+  client.__managedAttached = true;
   let current = {};
   try {
     current = JSON.parse(process.env.BOT_PRESENCE || '{}');
