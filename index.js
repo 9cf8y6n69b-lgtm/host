@@ -132,7 +132,10 @@ async function handleButton(i) {
 
   switch (id) {
     case 'bm:start':
-      return action(i, sel, () => manager.start(sel));
+      return action(i, sel, async () => {
+        await manager.ensureDeps(sel);
+        return manager.start(sel);
+      });
     case 'bm:stop':
       return action(i, sel, () => manager.stop(sel));
     case 'bm:restart':
@@ -332,7 +335,7 @@ async function handleUpload(i) {
 // ───────────── الأحداث ─────────────
 client.once(Events.ClientReady, async (c) => {
   console.log(`✅ بوت الإدارة جاهز: ${c.user.tag}`);
-  manager.init();
+  manager.init().catch((e) => console.error('init:', e));
 
   const guild = await c.guilds.fetch(cfg.guildId).catch(() => null);
   if (!guild) {
@@ -380,5 +383,18 @@ async function exit() {
 process.on('SIGINT', exit);
 process.on('SIGTERM', exit);
 process.on('unhandledRejection', (e) => console.error('unhandledRejection:', e));
+
+// استضافات مثل Render (Web Service) تطلب منفذاً مفتوحاً وإلا توقف الخدمة.
+// يشتغل فقط إذا كان متغير PORT موجوداً، وأيضاً مفيد لمواقع المراقبة (UptimeRobot).
+if (process.env.PORT) {
+  require('http')
+    .createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bot manager is running');
+    })
+    .listen(Number(process.env.PORT), '0.0.0.0', () =>
+      console.log(`🌐 health server on port ${process.env.PORT}`),
+    );
+}
 
 client.login(cfg.token);
