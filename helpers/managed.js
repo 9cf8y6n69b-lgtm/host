@@ -1,0 +1,57 @@
+// مساعد يربط بوتك (discord.js) بلوحة الإدارة:
+//   - يطبق الحالة المحفوظة عند التشغيل
+//   - يستقبل تغيير الحالة (بث / لعب / ...) مباشرة بدون إعادة تشغيل
+//
+// الاستخدام داخل ملف البوت قبل client.login:
+//   require('../helpers/managed')(client);
+
+const { Events, ActivityType } = require('discord.js');
+
+const TYPES = {
+  playing: ActivityType.Playing,
+  streaming: ActivityType.Streaming,
+  watching: ActivityType.Watching,
+  listening: ActivityType.Listening,
+  competing: ActivityType.Competing,
+};
+const STATUSES = ['online', 'idle', 'dnd', 'invisible'];
+
+function apply(client, p) {
+  if (!client.user || !p) return;
+  const status = STATUSES.includes(p.status) ? p.status : 'online';
+  const activities = [];
+  if (p.activityType && p.name) {
+    const a = { name: p.name, type: TYPES[p.activityType] ?? ActivityType.Playing };
+    if (p.activityType === 'streaming' && p.url) a.url = p.url;
+    activities.push(a);
+  }
+  client.user.setPresence({ status, activities });
+}
+
+module.exports = function managed(client) {
+  let current = {};
+  try {
+    current = JSON.parse(process.env.BOT_PRESENCE || '{}');
+  } catch {}
+
+  client.once(Events.ClientReady, () => apply(client, current));
+
+  let buf = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === 'presence') {
+          current = msg;
+          if (client.isReady()) apply(client, current);
+        }
+      } catch {}
+    }
+  });
+};
