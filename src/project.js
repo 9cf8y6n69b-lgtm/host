@@ -80,6 +80,7 @@ function cleanEnv() {
   const env = { ...process.env };
   delete env.TOKEN; // لا نمرر توكن بوت الإدارة للمكتبات المثبتة
   delete env.OWNER_IDS;
+  for (const k of Object.keys(env)) if (k.startsWith('TOKEN_')) delete env[k]; // توكنات البوتات الأخرى
   return env;
 }
 
@@ -163,4 +164,17 @@ async function installDeps(dir, onLine = () => {}) {
   return steps;
 }
 
-module.exports = { detectEntry, installDeps, venvPython, cleanEnv };
+/** هل المشروع يحتاج تثبيت مكتبات (node_modules / .venv ناقصة)؟ */
+function needsInstall(dir) {
+  try {
+    const pj = path.join(dir, 'package.json');
+    if (isFile(pj)) {
+      const pkg = JSON.parse(fs.readFileSync(pj, 'utf8'));
+      const has = Object.keys({ ...pkg.dependencies, ...pkg.optionalDependencies }).length > 0;
+      if (has && !fs.existsSync(path.join(dir, 'node_modules'))) return true;
+    }
+  } catch {}
+  return isFile(path.join(dir, 'requirements.txt')) && !venvPython(dir);
+}
+
+module.exports = { detectEntry, installDeps, venvPython, cleanEnv, needsInstall };

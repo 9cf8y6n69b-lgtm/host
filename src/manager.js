@@ -9,7 +9,12 @@ const STATE_FILE = path.join(cfg.dataDir, 'state.json');
 const MAX_LOG_LINES = 200;
 
 let state = { bots: {} };
-const running = new Map(); // file -> { proc, startedAt }
+const running = new Map(); // file -> { proc, startedAt, stopped }
+const restarts = new Map(); // file -> عدد محاولات إعادة التشغيل التلقائية
+const timers = new Map(); // file -> مؤقت إعادة التشغيل
+const MAX_RESTARTS = 5;
+const RESTART_BASE_MS = Number(process.env.RESTART_DELAY_MS) || 5000;
+let shuttingDown = false;
 const logs = new Map(); // file -> string[]
 
 // ───────────── الحالة المحفوظة (توكنات + حالات + تشغيل تلقائي) ─────────────
@@ -24,6 +29,12 @@ function loadState() {
 
 function saveState() {
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
+/** توكن البوت: المحفوظ من اللوحة، وإلا متغير بيئة TOKEN_<الاسم> (مثال: TOKEN_NORV_BOT) */
+const envKey = (file) => 'TOKEN_' + file.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+function tokenFor(file) {
+  return (state.bots[file]?.token || process.env[envKey(file)] || '').trim();
 }
 
 function entry(file) {
@@ -84,14 +95,52 @@ function pushLog(file, text) {
   logs.set(file, arr);
 }
 
+// ───────────── كتابة التوكن داخل ملفات البوت (.env / config.json) ─────────────
+const CRED_KEYS = ['TOKEN', 'DISCORD_TOKEN', 'BOT_TOKEN', 'GUILD_ID'];
+
+function writeCreds(cwd, token) {
+  if (!token) return;
+  try {
+    const envFile = path.join(cwd, '.env');
+    const keep = fs.existsSync(envFile)
+      ? fs
+          .readFileSync(envFile, 'utf8')
+          .split(/\r?\n/)
+          .filter((l) => l.trim() && !CRED_KEYS.some((k) => new RegExp(`^\\s*${k}\\s*=`).test(l)))
+      : [];
+    const vals = { TOKEN: token, DISCORD_TOKEN: token, BOT_TOKEN: token, GUILD_ID: cfg.guildId };
+    fs.writeFileSync(envFile, [...keep, ...CRED_KEYS.map((k) => `${k}=${vals[k]}`)].join('\n') + '\n', { mode: 0o600 });
+
+    const jsonFile = path.join(cwd, 'config.json');
+    let obj = {};
+    if (fs.existsSync(jsonFile)) {
+      try {
+        obj = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+      } catch {
+        obj = null;
+      }
+    }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      obj.token = token;
+      obj.guildId = cfg.guildId;
+      fs.writeFileSync(jsonFile, JSON.stringify(obj, null, 2), { mode: 0o600 });
+    }
+  } catch {}
+}
+
 // ───────────── التشغيل والإيقاف ─────────────
-function start(file) {
+function start(file, auto = false) {
   assertFile(file);
+  if (!auto) restarts.set(file, 0);
   if (running.has(file)) throw new Error('هذا البوت يعمل بالفعل.');
+  clearTimeout(timers.get(file));
+  timers.delete(file);
 
   const e = entry(file);
+  const token = tokenFor(file);
   const bot = resolveBot(file);
   const helpers = path.join(cfg.root, 'helpers');
+  if (bot.isDir) writeCreds(bot.cwd, token);
 
   let cmd;
   let args;
@@ -108,9 +157,9 @@ function start(file) {
   const env = project.cleanEnv();
   Object.assign(env, {
     PYTHONPATH: [helpers, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
-    BOT_TOKEN: e.token || '',
-    TOKEN: e.token || '',
-    DISCORD_TOKEN: e.token || '',
+    BOT_TOKEN: token,
+    TOKEN: token,
+    DISCORD_TOKEN: token,
     GUILD_ID: cfg.guildId,
     BOT_PRESENCE: JSON.stringify(e.presence || {}),
     PYTHONUNBUFFERED: '1',
@@ -137,21 +186,58 @@ function start(file) {
   proc.on('exit', (code, sig) => {
     pushLog(file, `[manager] exited code=${code} signal=${sig}`);
     if (running.get(file) === rec) running.delete(file);
+    if (rec.stopped || shuttingDown) return;
+
+    // انهار البوت: نعيد التشغيل تلقائياً (حتى 5 مرات، وتُصفَّر العدادات إذا اشتغل أكثر من دقيقة)
+    if (Date.now() - rec.startedAt > 60000) restarts.set(file, 0);
+    const n = (restarts.get(file) || 0) + 1;
+    if (n > MAX_RESTARTS) {
+      pushLog(file, `[manager] توقفت إعادة التشغيل التلقائية بعد ${MAX_RESTARTS} محاولات. راجع الخطأ أعلاه.`);
+      return;
+    }
+    restarts.set(file, n);
+    const wait = RESTART_BASE_MS * n;
+    pushLog(file, `[manager] إعادة تشغيل تلقائية بعد ${wait / 1000}ث (${n}/${MAX_RESTARTS})`);
+    timers.set(
+      file,
+      setTimeout(() => {
+        timers.delete(file);
+        try {
+          start(file, true);
+        } catch (err) {
+          pushLog(file, `[manager] تعذرت إعادة التشغيل: ${err.message}`);
+        }
+      }, wait),
+    );
   });
 
   e.autostart = true;
   saveState();
 
   return {
-    warning: e.token
+    warning: token
       ? null
       : '⚠️ لم تضبط توكن لهذا البوت. اضغط زر **التوكن** وأدخله (أو ضعه داخل ملف البوت نفسه).',
   };
 }
 
 function stop(file, keepAutostart = false) {
+  const pending = timers.has(file);
+  clearTimeout(timers.get(file));
+  timers.delete(file);
+  restarts.set(file, 0);
   const rec = running.get(file);
-  if (!rec) return Promise.reject(new Error('هذا البوت متوقف أصلاً.'));
+  if (!rec) {
+    if (pending) {
+      if (!keepAutostart) {
+        entry(file).autostart = false;
+        saveState();
+      }
+      return Promise.resolve(); // كان بانتظار إعادة تشغيل تلقائية، ألغيناها
+    }
+    return Promise.reject(new Error('هذا البوت متوقف أصلاً.'));
+  }
+  rec.stopped = true;
   if (!keepAutostart) {
     entry(file).autostart = false;
     saveState();
@@ -175,8 +261,15 @@ function stop(file, keepAutostart = false) {
   });
 }
 
+/** يثبّت المكتبات إن كانت ناقصة (مشاريع مرفوعة مع الكود على GitHub مثلاً) */
+async function ensureDeps(file) {
+  const bot = resolveBot(file);
+  if (bot.isDir && project.needsInstall(bot.cwd)) await setup(file);
+}
+
 async function restart(file) {
   if (running.has(file)) await stop(file);
+  await ensureDeps(file);
   return start(file);
 }
 
@@ -231,27 +324,31 @@ function info(file) {
     kind: bot?.kind === 'python' ? 'Python' : 'Node.js',
     isDir: !!bot?.isDir,
     entry: bot?.entry || file,
-    hasToken: !!e.token,
+    hasToken: !!tokenFor(file),
     presence: e.presence || null,
   };
 }
 
 // ───────────── دورة حياة المدير ─────────────
-function init() {
+async function init() {
   loadState();
+  // AUTOSTART=bot1,bot2 يشغّل هذه البوتات عند كل إقلاع (مفيد لأن data/ تُمسح في الاستضافة المجانية)
+  const forced = (process.env.AUTOSTART || '').split(',').map((x) => x.trim()).filter(Boolean);
   for (const file of listFiles()) {
-    if (state.bots[file]?.autostart) {
-      try {
-        start(file);
-        console.log(`▶️  تشغيل تلقائي: ${file}`);
-      } catch (err) {
-        console.error(`تعذر تشغيل ${file}: ${err.message}`);
-      }
+    if (!(state.bots[file]?.autostart || forced.includes(file))) continue;
+    try {
+      await ensureDeps(file);
+      start(file);
+      console.log(`▶️  تشغيل تلقائي: ${file}`);
+    } catch (err) {
+      console.error(`تعذر تشغيل ${file}: ${err.message}`);
     }
   }
 }
 
 async function shutdown() {
+  shuttingDown = true;
+  for (const t of timers.values()) clearTimeout(t);
   await Promise.all([...running.keys()].map((f) => stop(f, true).catch(() => {})));
 }
 
@@ -262,6 +359,7 @@ module.exports = {
   start,
   stop,
   restart,
+  ensureDeps,
   setup,
   setToken,
   setPresence,
