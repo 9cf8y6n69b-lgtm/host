@@ -61,8 +61,18 @@ function start(subId) {
     cwd: sub.dir,
     // نعطي البوت فقط المتغيرات اللي يحتاجها، بدون توكن بوت المتجر
     env: { PATH: process.env.PATH, NODE_ENV: 'production', TOKEN: token, DISCORD_TOKEN: token, BOT_TOKEN: token, GUILD_ID: sub.guild_id },
-    stdio: ['ignore', out, out],
+    stdio: ['ignore', 'pipe', 'pipe'],
   });
+  // نكتب مخرجات بوت العميل في out.log وفي لوقز Render بعد
+  const tag = `[sub ${subId}] `;
+  const pipeOut = (stream, target) => stream.on('data', (d) => {
+    fs.writeSync(out, d);
+    target.write(d.toString().split('\n').filter(Boolean).map((l) => tag + l).join('\n') + '\n');
+  });
+  pipeOut(child.stdout, process.stdout);
+  pipeOut(child.stderr, process.stderr);
+  child.on('error', (e) => console.error(tag + 'spawn error:', e.message));
+  child.on('exit', (code, sig) => console.log(tag + `exited code=${code} signal=${sig}`));
   state.child = child;
   procs.set(subId, state);
   child.on('exit', () => {
