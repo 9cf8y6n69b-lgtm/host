@@ -47,5 +47,8 @@ client.on(Events.InteractionCreate, async (i) => {
   }
 });
 
+// سيرفر صغير عشان Render يلقى بورت مفتوح
+require('http').createServer((_, res) => res.end('ok')).listen(process.env.PORT || 3000);
+
 process.on('SIGINT', () => process.exit(0));
 client.login(process.env.DISCORD_TOKEN);
