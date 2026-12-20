@@ -51,8 +51,10 @@ function buildPanel(selected) {
   c.addSeparatorComponents(sep());
 
   const list = files.length
-    ? files.map((f) => `${manager.isRunning(f) ? '🟢' : '⚫'} \`${f}\``).join('\n')
-    : '_لا توجد ملفات داخل مجلد `bots` — ضع ملفاتك فيه أو استخدم `/upload`._';
+    ? files
+        .map((f) => `${manager.isRunning(f) ? '🟢' : '⚫'} ${manager.info(f).isDir ? '📦' : '📄'} \`${f}\``)
+        .join('\n')
+    : '_لا توجد ملفات داخل مجلد `bots` — استخدم `/upload` وارفع ملف أو zip._';
   c.addTextDisplayComponents(text(`### 📂 الملفات (${files.length})\n${list}`));
 
   const selectable = files.filter((f) => f.length <= 100).slice(0, 25);
@@ -65,7 +67,9 @@ function buildPanel(selected) {
           new StringSelectMenuOptionBuilder()
             .setLabel(f)
             .setValue(f)
-            .setDescription(manager.isRunning(f) ? 'يعمل الآن' : 'متوقف')
+            .setDescription(
+              `${manager.info(f).isDir ? 'مشروع zip • ' : ''}${manager.isRunning(f) ? 'يعمل الآن' : 'متوقف'}`,
+            )
             .setEmoji(manager.isRunning(f) ? '🟢' : '⚫')
             .setDefault(f === selected),
         ),
@@ -83,7 +87,8 @@ function buildPanel(selected) {
       text(
         `### 📄 الملف المحدد\n` +
           `**الاسم:** \`${selected}\`\n` +
-          `**النوع:** ${info.kind}\n` +
+          `**النوع:** ${info.kind}${info.isDir ? ' (مشروع zip)' : ''}\n` +
+          (info.isDir ? `**الملف الرئيسي:** \`${info.entry}\`\n` : '') +
           `**الحالة:** ${state}\n` +
           `**التوكن:** ${info.hasToken ? '✅ مضبوط' : '❌ غير مضبوط'}\n` +
           `**حالة البوت:** ${describePresence(info.presence)}`,

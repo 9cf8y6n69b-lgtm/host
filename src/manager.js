@@ -2,6 +2,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const cfg = require('./config');
+const project = require('./project');
 
 const RUNNERS = { '.js': 'node', '.mjs': 'node', '.cjs': 'node', '.py': 'python' };
 const STATE_FILE = path.join(cfg.dataDir, 'state.json');
@@ -30,11 +31,21 @@ function entry(file) {
 }
 
 // ───────────── الملفات ─────────────
+const IGNORED_DIRS = new Set(['node_modules', '__pycache__']);
+
+/** ملفات .js/.py مباشرة + مجلدات مشاريع (من zip) فيها ملف رئيسي معروف */
 function listFiles() {
   try {
     return fs
       .readdirSync(cfg.botsDir, { withFileTypes: true })
-      .filter((d) => d.isFile() && RUNNERS[path.extname(d.name).toLowerCase()])
+      .filter((d) => {
+        if (d.isFile()) return !!RUNNERS[path.extname(d.name).toLowerCase()];
+        if (d.isDirectory()) {
+          if (d.name.startsWith('.') || IGNORED_DIRS.has(d.name)) return false;
+          return !!project.detectEntry(path.join(cfg.botsDir, d.name));
+        }
+        return false;
+      })
       .map((d) => d.name)
       .sort((a, b) => a.localeCompare(b));
   } catch {
@@ -42,7 +53,23 @@ function listFiles() {
   }
 }
 
-const kindOf = (file) => RUNNERS[path.extname(file).toLowerCase()];
+/** يحدد كيف يُشغَّل هذا الاسم: { cwd, entry, kind: 'node'|'python', isDir } */
+function resolveBot(file) {
+  const full = path.join(cfg.botsDir, file);
+  let st;
+  try {
+    st = fs.statSync(full);
+  } catch {
+    throw new Error('الملف غير موجود في مجلد bots.');
+  }
+  if (st.isDirectory()) {
+    const d = project.detectEntry(full);
+    if (!d) throw new Error('لم أجد الملف الرئيسي للمشروع (index.js / main.py ...).');
+    return { cwd: full, entry: d.file, kind: d.kind, isDir: true };
+  }
+  const kind = RUNNERS[path.extname(file).toLowerCase()] === 'node' ? 'node' : 'python';
+  return { cwd: cfg.botsDir, entry: file, kind, isDir: false };
+}
 
 function assertFile(file) {
   if (!listFiles().includes(file)) throw new Error('الملف غير موجود في مجلد bots.');
@@ -63,15 +90,24 @@ function start(file) {
   if (running.has(file)) throw new Error('هذا البوت يعمل بالفعل.');
 
   const e = entry(file);
-  const kind = kindOf(file);
-  const cmd = kind === 'node' ? process.execPath : cfg.pythonBin;
-  const args = kind === 'python' ? ['-u', file] : [file];
+  const bot = resolveBot(file);
+  const helpers = path.join(cfg.root, 'helpers');
+
+  let cmd;
+  let args;
+  if (bot.kind === 'node') {
+    cmd = process.execPath;
+    // الملف التمهيدي يربط أي بوت discord.js بلوحة الحالة تلقائياً (بدون تعديل كود البوت)
+    args = ['-r', path.join(helpers, 'auto-managed.js'), bot.entry];
+  } else {
+    cmd = (bot.isDir && project.venvPython(bot.cwd)) || cfg.pythonBin;
+    args = ['-u', bot.entry];
+  }
 
   // لا نمرر توكن بوت الإدارة للبوتات المستضافة، كل بوت يأخذ توكنه الخاص
-  const env = { ...process.env };
-  delete env.TOKEN;
-  delete env.OWNER_IDS;
+  const env = project.cleanEnv();
   Object.assign(env, {
+    PYTHONPATH: [helpers, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
     BOT_TOKEN: e.token || '',
     TOKEN: e.token || '',
     DISCORD_TOKEN: e.token || '',
@@ -81,15 +117,14 @@ function start(file) {
   });
 
   const proc = spawn(cmd, args, {
-    cwd: cfg.botsDir,
+    cwd: bot.cwd,
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
   const rec = { proc, startedAt: Date.now() };
   running.set(file, rec);
-  logs.set(file, []);
-  pushLog(file, `[manager] started pid=${proc.pid}`);
+  pushLog(file, `[manager] started pid=${proc.pid} (${bot.entry})`);
 
   const onData = (d) => pushLog(file, d.toString());
   proc.stdout.on('data', onData);
@@ -167,6 +202,17 @@ function setPresence(file, presence) {
   }
 }
 
+// ───────────── تجهيز المشروع (تثبيت المكتبات) ─────────────
+async function setup(file) {
+  assertFile(file);
+  const bot = resolveBot(file);
+  if (!bot.isDir) return [];
+  pushLog(file, '[manager] تجهيز المشروع ...');
+  const steps = await project.installDeps(bot.cwd, (t) => pushLog(file, t));
+  for (const st of steps) pushLog(file, `[manager] ${st.label}: ${st.ok ? 'OK' : 'FAILED'} (${st.detail})`);
+  return steps;
+}
+
 // ───────────── معلومات ─────────────
 const isRunning = (file) => running.has(file);
 const getLogs = (file) => logs.get(file) || [];
@@ -174,11 +220,17 @@ const getLogs = (file) => logs.get(file) || [];
 function info(file) {
   const e = state.bots[file] || {};
   const rec = running.get(file);
+  let bot = null;
+  try {
+    bot = resolveBot(file);
+  } catch {}
   return {
     running: !!rec,
     pid: rec ? rec.proc.pid : null,
     uptimeMs: rec ? Date.now() - rec.startedAt : 0,
-    kind: kindOf(file) === 'python' ? 'Python' : 'Node.js',
+    kind: bot?.kind === 'python' ? 'Python' : 'Node.js',
+    isDir: !!bot?.isDir,
+    entry: bot?.entry || file,
     hasToken: !!e.token,
     presence: e.presence || null,
   };
@@ -210,6 +262,7 @@ module.exports = {
   start,
   stop,
   restart,
+  setup,
   setToken,
   setPresence,
   isRunning,
