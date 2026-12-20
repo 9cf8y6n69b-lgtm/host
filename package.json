@@ -1,15 +1,15 @@
 {
-  "name": "bot-manager",
+  "name": "norv-store-bot",
   "version": "1.0.0",
-  "description": "بوت لإدارة وتشغيل ملفات بوتات (JS / Python) من لوحة Components V2",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
-  },
-  "engines": {
-    "node": ">=18"
+    "start": "node index.js",
+    "emojis": "node scripts/upload-emojis.js"
   },
   "dependencies": {
-    "discord.js": "^14.22.1"
+    "adm-zip": "^0.5.16",
+    "better-sqlite3": "^11.7.0",
+    "discord.js": "^14.18.0",
+    "dotenv": "^16.4.7"
   }
 }
