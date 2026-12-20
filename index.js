@@ -14,6 +14,8 @@ const {
 } = require('discord.js');
 
 const cfg = require('./src/config');
+const { extractZip } = require('./src/zip');
+const { detectEntry } = require('./src/project');
 const manager = require('./src/manager');
 const { buildPanel } = require('./src/panel');
 const { parsePresence } = require('./src/presence');
@@ -34,14 +36,20 @@ const commands = [
   },
   {
     name: 'upload',
-    description: 'رفع ملف بوت (js أو py) إلى مجلد bots',
+    description: 'رفع بوت (zip أو js أو py) وتشغيله',
     defaultMemberPermissions: PermissionFlagsBits.Administrator,
     options: [
       {
         type: ApplicationCommandOptionType.Attachment,
         name: 'file',
-        description: 'ملف البوت',
+        description: 'ملف zip للمشروع، أو ملف js / py',
         required: true,
+      },
+      {
+        type: ApplicationCommandOptionType.Boolean,
+        name: 'start',
+        description: 'تشغيل البوت بعد الرفع (الافتراضي: نعم)',
+        required: false,
       },
     ],
   },
@@ -197,29 +205,128 @@ async function handleModal(i) {
   }
 }
 
-async function handleUpload(i) {
-  await i.deferReply({ flags: EPHEMERAL });
-  const att = i.options.getAttachment('file');
-  const ext = path.extname(att.name).toLowerCase();
+const uploading = new Set();
+const ZIP_MAX = 25 * 1024 * 1024;
 
-  if (!['.js', '.mjs', '.cjs', '.py'].includes(ext)) {
-    return i.editReply('❌ الصيغ المدعومة: `.js` و `.py`');
+async function download(att) {
+  const res = await fetch(att.url);
+  if (!res.ok) throw new Error('تعذر تحميل الملف من ديسكورد.');
+  return Buffer.from(await res.arrayBuffer());
+}
+
+/** يوقف البوت إن كان شغّالاً (للاستبدال) ويرجع هل كان شغّالاً */
+async function stopIfRunning(name) {
+  if (!manager.isRunning(name)) return false;
+  await manager.stop(name, true);
+  return true;
+}
+
+async function startAndReport(name, lines) {
+  try {
+    const r = manager.start(name);
+    await sleep(1500); // لنعرف إن انهار فور التشغيل
+    if (manager.isRunning(name)) lines.push('▶️ البوت **شغّال** الآن.');
+    else lines.push('⚠️ البوت توقف فور التشغيل — شوف زر **السجل** في `/panel`.');
+    if (r?.warning) lines.push(r.warning);
+  } catch (e) {
+    lines.push(`❌ تعذر التشغيل: ${e.message}`);
   }
-  if (att.size > 1_000_000) return i.editReply('❌ الملف أكبر من 1MB.');
+}
 
+async function uploadZip(i, att, wantStart) {
+  if (att.size > ZIP_MAX) return i.editReply('❌ ملف zip أكبر من 25MB.');
+
+  const base = path.basename(att.name, path.extname(att.name));
+  const name = base.replace(/[^\w.\-]/g, '_').replace(/^\.+/, '').slice(0, 60) || 'bot';
+  const target = path.join(cfg.botsDir, name);
+  if (fs.existsSync(target) && !fs.statSync(target).isDirectory()) {
+    return i.editReply(`❌ يوجد ملف باسم \`${name}\` في مجلد bots، غيّر اسم الـ zip.`);
+  }
+
+  const buf = await download(att);
+  const tmp = fs.mkdtempSync(path.join(cfg.dataDir, 'tmp-'));
+  let count;
+  let entry;
+  try {
+    ({ files: count } = extractZip(buf, tmp));
+    if (!count) throw new Error('ملف zip فارغ.');
+    entry = detectEntry(tmp);
+    if (!entry) {
+      const top = fs.readdirSync(tmp).slice(0, 10).map((f) => `\`${f}\``).join('، ');
+      throw new Error(
+        'لم أجد الملف الرئيسي للبوت. أحتاج مثلاً `index.js` أو `main.py` (أو `main` في package.json).' +
+          (top ? `\nالموجود: ${top}` : ''),
+      );
+    }
+
+    const wasRunning = await stopIfRunning(name);
+    fs.mkdirSync(target, { recursive: true });
+    // دمج فوق المجلد القديم: تبقى ملفات البيانات (قواعد بيانات، node_modules...) ولا تُحذف
+    fs.cpSync(tmp, target, { recursive: true, force: true });
+
+    await i.editReply('⏳ تم فك الضغط، جاري تثبيت المكتبات...');
+    const steps = await manager.setup(name);
+
+    const lines = [
+      `✅ تم رفع \`${name}\` (${count} ملف)`,
+      `📍 الملف الرئيسي: \`${entry.file}\` — ${entry.kind === 'python' ? 'Python' : 'Node.js'}`,
+    ];
+    if (steps.length) {
+      for (const st of steps) {
+        lines.push(`${st.ok ? '📦' : '❌'} ${st.label}: ${st.ok ? st.detail : `فشل (${st.detail}) — شوف السجل`}`);
+      }
+    } else {
+      lines.push('📦 لا توجد مكتبات تحتاج تثبيت.');
+    }
+
+    if (wantStart || wasRunning) await startAndReport(name, lines);
+    else lines.push('ℹ️ لم يُشغَّل (اختر `start: نعم` أو شغّله من `/panel`).');
+
+    return i.editReply(lines.join('\n').slice(0, 1900));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+async function uploadSingle(i, att, wantStart) {
   const safe = path.basename(att.name).replace(/[^\w.\-]/g, '_');
   if (safe.length > 100) return i.editReply('❌ اسم الملف طويل.');
-  if (manager.isRunning(safe)) return i.editReply('❌ أوقف البوت أولاً قبل استبدال ملفه.');
+  if (att.size > 1_000_000) return i.editReply('❌ الملف أكبر من 1MB.');
 
   const dest = path.join(cfg.botsDir, safe);
   if (path.dirname(dest) !== cfg.botsDir) return i.editReply('❌ اسم ملف غير صالح.');
 
-  const res = await fetch(att.url);
-  if (!res.ok) return i.editReply('❌ تعذر تحميل الملف من ديسكورد.');
+  const buf = await download(att);
   const existed = fs.existsSync(dest);
-  fs.writeFileSync(dest, Buffer.from(await res.arrayBuffer()));
+  const wasRunning = await stopIfRunning(safe);
+  fs.writeFileSync(dest, buf);
 
-  return i.editReply(`✅ ${existed ? 'تم استبدال' : 'تم رفع'} \`${safe}\` — استخدم \`/panel\` لتشغيله.`);
+  const lines = [`✅ ${existed ? 'تم استبدال' : 'تم رفع'} \`${safe}\``];
+  if (wantStart || wasRunning) await startAndReport(safe, lines);
+  else lines.push('ℹ️ لم يُشغَّل — شغّله من `/panel`.');
+  return i.editReply(lines.join('\n').slice(0, 1900));
+}
+
+async function handleUpload(i) {
+  await i.deferReply({ flags: EPHEMERAL });
+  const att = i.options.getAttachment('file');
+  const wantStart = i.options.getBoolean('start') ?? true;
+  const ext = path.extname(att.name).toLowerCase();
+
+  if (!['.zip', '.js', '.mjs', '.cjs', '.py'].includes(ext)) {
+    return i.editReply('❌ الصيغ المدعومة: `.zip` و `.js` و `.py`');
+  }
+
+  const key = ext === '.zip' ? path.basename(att.name, ext) : att.name;
+  if (uploading.has(key)) return i.editReply('⏳ هذا الملف قيد المعالجة، انتظر.');
+  uploading.add(key);
+  try {
+    return await (ext === '.zip' ? uploadZip(i, att, wantStart) : uploadSingle(i, att, wantStart));
+  } catch (e) {
+    return i.editReply(`❌ ${e.message}`.slice(0, 1900));
+  } finally {
+    uploading.delete(key);
+  }
 }
 
 // ───────────── الأحداث ─────────────
