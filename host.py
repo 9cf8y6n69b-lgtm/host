@@ -10,6 +10,7 @@ from pathlib import Path
 
 import aiohttp
 import discord
+from aiohttp import web
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
@@ -87,7 +88,23 @@ async def section_names(i: discord.Interaction, current: str):
 
 
 class Host(commands.Bot):
+    web_runner = None
+
+    async def start_web(self) -> None:
+        # Render يطلب بورت مفتوح في Web Service
+        async def status(_request):
+            return web.Response(text="ok")
+
+        app = web.Application()
+        app.router.add_get("/", status)
+        self.web_runner = web.AppRunner(app)
+        await self.web_runner.setup()
+        port = int(os.getenv("PORT") or 10000)
+        await web.TCPSite(self.web_runner, "0.0.0.0", port).start()
+        logging.getLogger("discord.host").info("البورت شغال: %s", port)
+
     async def setup_hook(self) -> None:
+        await self.start_web()
         await self.tree.sync()
         for bot_id in m.state["bots"]:  # يعيد تشغيل البوتات بعد إعادة التشغيل
             try:
@@ -98,6 +115,8 @@ class Host(commands.Bot):
     async def close(self) -> None:
         for bot_id in list(m.procs):
             m.stop(bot_id)
+        if self.web_runner:
+            await self.web_runner.cleanup()
         await super().close()
 
 
