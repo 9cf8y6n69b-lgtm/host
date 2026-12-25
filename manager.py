@@ -222,7 +222,7 @@ class Manager:
     @staticmethod
     def clean_env() -> dict[str, str]:
         # ما نمرر أسرار بوت الاستضافة للبوتات المرفوعة
-        return {k: v for k, v in os.environ.items() if k not in ("HOST_TOKEN", "OWNER_IDS")}
+        return {k: v for k, v in os.environ.items() if k not in ("HOST_TOKEN", "OWNER_IDS", "BACKUP_KEY")}
 
     def start(self, bot_id: str) -> subprocess.Popen:
         with self.lock:

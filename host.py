@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import gzip
 import io
+import json
 import logging
 import os
 import sys
 import tempfile
+import time
+import zipfile
 from collections import defaultdict
 from pathlib import Path
 
@@ -18,6 +21,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
+import backup
 from manager import BOTS, Manager
 
 load_dotenv(Path(__file__).resolve().parent / "host.env")
@@ -87,7 +91,8 @@ async def deploy_bot(i: discord.Interaction, token: str, guild: str, source: Pat
         return await reply(i, str(e))
     if not ok:
         return await reply(i, f"البوت {me['username']} طفى. شوف «عرض اللوقات».")
-    await reply(i, f"اشتغل {me['username']} على البورت {m.state['bots'][bot_id]['port']}\n{invite_link(bot_id)}")
+    note = await auto_backup(i.client)
+    await reply(i, f"اشتغل {me['username']} على البورت {m.state['bots'][bot_id]['port']}\n{invite_link(bot_id)}{note}")
 
 
 class Modal(discord.ui.Modal):
@@ -150,7 +155,8 @@ class UpdateModal(Modal, title="تحديث ملف البوت"):
             source, entry = await unpack_upload(self.file.component.values[0], tmp,
                                                 self.entry.component.value.strip())
             ok = await run(self.bot_id, m.deploy, self.bot_id, source, entry)
-        await reply(i, "تم التحديث وهو شغال." if ok else "النسخة الجديدة طفت، ورجعت القديمة. شوف اللوقات.")
+        note = await auto_backup(i.client) if ok else ""
+        await reply(i, ("تم التحديث وهو شغال." + note) if ok else "النسخة الجديدة طفت، ورجعت القديمة. شوف اللوقات.")
 
 
 class TokenModal(Modal, title="تفعيل البوت"):
@@ -277,6 +283,7 @@ def control_card(bot_id: str, note: str = "") -> Card:
         [Btn("تحديث الملف", lambda i: i.response.send_modal(UpdateModal(bot_id))),
          Btn("اللوقات", lambda i: log_menu(i, bot_id)),
          Btn("الدعوة", lambda i: send_invite(i, bot_id))],
+        [Btn("تغيير السيرفر", lambda i: i.response.send_modal(GuildModal(bot_id)))],
     )
 
 
@@ -340,6 +347,144 @@ async def show_logs(i: discord.Interaction) -> None:
     await open_picker(i, "### عرض اللوقات", log_menu)
 
 
+# ---------- تغيير السيرفر ----------
+class GuildModal(Modal, title="تغيير سيرفر البوت"):
+    guild = discord.ui.TextInput(label="آيدي السيرفر الجديد", min_length=17, max_length=20)
+
+    def __init__(self, bot_id: str) -> None:
+        super().__init__()
+        self.bot_id = bot_id
+
+    async def on_submit(self, i: discord.Interaction) -> None:
+        await i.response.defer(ephemeral=True, thinking=True)
+        guild = self.guild.value.strip()
+        if not guild.isdigit():
+            return await reply(i, "آيدي السيرفر أرقام فقط.")
+        if self.bot_id not in m.state["bots"]:
+            return await reply(i, "ما لقيته.")
+        async with LOCKS[self.bot_id]:
+            bot = m.state["bots"][self.bot_id]
+            bot["guild"] = int(guild)
+            m.save()
+            ok = bot.get("stopped") or await asyncio.to_thread(m.restart, self.bot_id)
+            token = bot["token"]
+        text = "تم تغيير السيرفر." if ok else "تغيّر السيرفر لكن البوت طفى، شوف اللوقات."
+        async with aiohttp.ClientSession(headers={"Authorization": f"Bot {token}"}) as s:
+            async with s.get(f"https://discord.com/api/v10/guilds/{guild}") as r:
+                if r.status != 200:
+                    text += f"\nالبوت مو داخل السيرفر الجديد، ضيفه:\n{invite_link(self.bot_id)}&guild_id={guild}"
+        await reply(i, text + await auto_backup(i.client))
+
+
+# ---------- النسخ الاحتياطي ----------
+BACKUP_LOCK = asyncio.Lock()
+
+
+async def send_backup(client: discord.Client) -> str:
+    channel_id = m.state.get("backup_channel")
+    if not channel_id:
+        raise ValueError("حدد روم النسخ أول.")
+    backup.check_key()
+    async with BACKUP_LOCK:
+        channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
+        buffer, saved = io.BytesIO(), {}
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as z:
+            for bot_id in list(m.state["bots"]):
+                async with LOCKS[bot_id]:  # ما ننسخ بوت وهو يتحدث
+                    if bot_id in m.state["bots"]:
+                        await asyncio.to_thread(backup.add_bot, z, bot_id)
+                        saved[bot_id] = dict(m.state["bots"][bot_id])
+            z.writestr("bots.json", json.dumps(saved, ensure_ascii=False))
+        blob = await asyncio.to_thread(backup.seal, buffer.getvalue())
+        size = getattr(channel.guild, "filesize_limit", 8 * 1024 * 1024) - 64 * 1024
+        parts = [blob[p:p + size] for p in range(0, len(blob), size)]
+        if len(parts) > 10:
+            raise ValueError("النسخة أكبر من 10 أجزاء، خفف ملفات البوتات.")
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for n, part in enumerate(parts, 1):
+            await channel.send(f"نسخة احتياطية `{stamp}` — {len(saved)} بوت — جزء {n}/{len(parts)}",
+                               file=discord.File(io.BytesIO(part), f"backup-{stamp}.part{n:02}.bin"))
+    return f"تم إرسال النسخة إلى <#{channel_id}>."
+
+
+async def auto_backup(client: discord.Client) -> str:
+    """تتنفذ بعد كل تحديث. فشلها ما يوقف العملية الأصلية."""
+    if not m.state.get("backup_channel"):
+        return ""
+    try:
+        return "\n" + await send_backup(client)
+    except ValueError as e:
+        return f"\n⚠️ ما انرسلت النسخة: {e}"
+    except Exception:
+        logging.exception("فشل النسخ الاحتياطي")
+        return "\n⚠️ ما انرسلت النسخة، تأكد من صلاحيات البوت في الروم."
+
+
+class BackupChannel(discord.ui.ChannelSelect):
+    def __init__(self) -> None:
+        super().__init__(placeholder="اختر روم النسخ", channel_types=[discord.ChannelType.text])
+
+    async def callback(self, i: discord.Interaction) -> None:
+        try:
+            backup.check_key()
+        except ValueError as e:
+            return await i.response.send_message(str(e), ephemeral=True)
+        await i.response.defer(ephemeral=True, thinking=True)
+        m.state["backup_channel"] = self.values[0].id
+        m.save()
+        await reply(i, "تم تحديد الروم." + await auto_backup(i.client))
+
+
+async def show_backup_channel(i: discord.Interaction) -> None:
+    await i.response.send_message(
+        view=Card("### روم النسخ الاحتياطي\nاختر روم خاص ما يشوفه غيرك.", [BackupChannel()]), ephemeral=True)
+
+
+async def backup_now(i: discord.Interaction) -> None:
+    await i.response.defer(ephemeral=True, thinking=True)
+    try:
+        await reply(i, await send_backup(i.client))
+    except ValueError as e:
+        await reply(i, str(e))
+    except discord.HTTPException:
+        await reply(i, "ما قدرت أرسل، تأكد من صلاحيات البوت في الروم.")
+
+
+class RestoreModal(Modal, title="استرجاع نسخة"):
+    def __init__(self) -> None:
+        super().__init__()
+        self.files = discord.ui.Label(text="ملفات النسخة", description="ارفع كل أجزاء نفس النسخة",
+                                      component=discord.ui.FileUpload(min_values=1, max_values=10))
+        self.add_item(self.files)
+
+    async def on_submit(self, i: discord.Interaction) -> None:
+        await i.response.defer(ephemeral=True, thinking=True)
+        files = sorted(self.files.component.values, key=lambda a: a.filename)
+        blob = b"".join([await a.read() for a in files])
+        with await asyncio.to_thread(backup.open_sealed, blob) as z:
+            bots = json.loads(z.read("bots.json"))
+            done, bad = [], []
+            for bot_id, info in bots.items():
+                name = info.get("name") or bot_id
+                try:
+                    ok = await run(bot_id, backup.restore_bot, m, z, bot_id, info)
+                    (done if ok else bad).append(name)
+                except Exception:
+                    logging.exception("فشل استرجاع %s", bot_id)
+                    bad.append(name)
+        text = f"رجع {len(done)} من {len(bots)} بوت."
+        if bad:
+            text += "\nفيه مشكلة (شوف اللوقات): " + "، ".join(bad)
+        try:
+            await reply(i, text[:1900])
+        except discord.HTTPException:  # الرد انتهت مدته لو طوّل التثبيت
+            await i.channel.send(text[:1900])
+
+
+async def show_restore(i: discord.Interaction) -> None:
+    await i.response.send_modal(RestoreModal())
+
+
 def main_panel() -> Card:
     # custom_id ثابت عشان الأزرار تشتغل حتى بعد رستارت الاستضافة
     return Card(
@@ -348,6 +493,9 @@ def main_panel() -> Card:
          Btn("التحكم بالبوتات", show_control, custom_id="panel:control")],
         [Btn("تشغيل بوت", show_run, custom_id="panel:run"),
          Btn("عرض اللوقات", show_logs, custom_id="panel:logs")],
+        [Btn("روم النسخ", show_backup_channel, custom_id="panel:bk_channel"),
+         Btn("نسخة الآن", backup_now, custom_id="panel:bk_now"),
+         Btn("استرجاع", show_restore, custom_id="panel:bk_restore")],
         timeout=None,
     )
 
@@ -447,7 +595,7 @@ async def stop_bot(i: discord.Interaction, ايدي_البوت: str):
         return await i.response.send_message("ما لقيته.", ephemeral=True)
     await i.response.defer(ephemeral=True)
     await run(ايدي_البوت, m.remove, ايدي_البوت)
-    await i.followup.send("تم الإيقاف.", ephemeral=True)
+    await i.followup.send("تم الإيقاف." + await auto_backup(i.client), ephemeral=True)
 
 
 if __name__ == "__main__":
