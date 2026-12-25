@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from manager import Manager
+from manager import BOTS, Manager
 
 load_dotenv(Path(__file__).resolve().parent / "host.env")
 OWNERS = {int(x) for x in os.getenv("OWNER_IDS", "").replace(",", " ").split() if x.isdigit()}
@@ -51,6 +51,22 @@ async def identify(token: str) -> dict | None:
             return await r.json() if r.status == 200 else None
 
 
+def invite_link(bot_id: str) -> str:
+    return f"https://discord.com/oauth2/authorize?client_id={bot_id}&scope=bot+applications.commands&permissions=8"
+
+
+async def send_invite(i: discord.Interaction, bot_id: str) -> None:
+    if bot_id not in m.state["bots"]:
+        return await i.response.send_message("ما لقيته.", ephemeral=True)
+    link = invite_link(bot_id)
+    path = BOTS / bot_id / "invite.txt"
+    text = path.read_text("utf-8-sig", "replace").strip() if path.is_file() else ""
+    text = text or "### دعوة {name}\nاضغط الزر وضيف البوت لسيرفرك."
+    text = text.replace("{name}", label(bot_id)).replace("{link}", link)[:3800]
+    button = discord.ui.Button(label="دعوة البوت", url=link)  # أزرار الروابط رمادية
+    await i.response.send_message(view=Card(text, [button]), allowed_mentions=discord.AllowedMentions.none())
+
+
 async def reply(i: discord.Interaction, text: str) -> None:
     await i.followup.send(text, ephemeral=True)
 
@@ -71,8 +87,7 @@ async def deploy_bot(i: discord.Interaction, token: str, guild: str, source: Pat
         return await reply(i, str(e))
     if not ok:
         return await reply(i, f"البوت {me['username']} طفى. شوف «عرض اللوقات».")
-    invite = f"https://discord.com/oauth2/authorize?client_id={bot_id}&scope=bot+applications.commands&permissions=8"
-    await reply(i, f"اشتغل {me['username']} على البورت {m.state['bots'][bot_id]['port']}\n{invite}")
+    await reply(i, f"اشتغل {me['username']} على البورت {m.state['bots'][bot_id]['port']}\n{invite_link(bot_id)}")
 
 
 class Modal(discord.ui.Modal):
@@ -260,7 +275,8 @@ def control_card(bot_id: str, note: str = "") -> Card:
          Btn("رستارت", lambda i: operate(i, m.restart, done="تمت إعادة التشغيل.",
                                           failed="طفى بعد التشغيل، شوف اللوقات."))],
         [Btn("تحديث الملف", lambda i: i.response.send_modal(UpdateModal(bot_id))),
-         Btn("اللوقات", lambda i: log_menu(i, bot_id))],
+         Btn("اللوقات", lambda i: log_menu(i, bot_id)),
+         Btn("الدعوة", lambda i: send_invite(i, bot_id))],
     )
 
 
